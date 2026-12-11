@@ -40,3 +40,13 @@ python3 -m app call ask-beam-booking --body '{"proposal": "proposal-7", "team": 
 ```
 
 确认数据的在线传播时，查询 `inspect-answer` 可读取持久化回执。
+
+### 续问主题与咨询号交接
+
+同一 `conversation`（原咨询号）下，“它呢”等指问会一直继承最初的实质问题——连问多遍也接得上时数；问答命中的规范段自动登记为该咨询号下的未结事项与线下窗口（`P7-3` 时数修改→`排班室`，`P7-4` 跨夜签收→`值班室`）。
+
+- `handover`：按原咨询号交接，接班人只接最紧急的一个未结窗口（两件时为排班室改时数；只有一件时接那一件），其余仍归交班人；同号重试不重复派活。
+- `inspect-handover`（别名 `consultation`）：凭原咨询号查每件事的状态、窗口与原定跟进人。
+- `record-completion`（别名 `complete-matter`/`办结`）：登记晚到办结；重复投递幂等，余下事项保持原归属，两件都办结后 `pending_windows` 为空。
+
+完整字段与复现脚本见 [咨询号续问与交接班窗口](docs/handover.md)。100 个咨询号 × 32 次“它呢”、≥95% 追问在 6 ms 内的契约由 `tests/test_dialogue_topic.py` 守护。

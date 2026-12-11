@@ -6,6 +6,15 @@ import re
 import unicodedata
 
 from domain import answers, beams, policies, proposals, teams
+from domain import handover as handover_ledger
+# 交接班/办结入口也可从对话模块直接调用（同一套实现）。
+from domain.handover import (  # noqa: F401
+    consultation_view,
+    handover,
+    inspect as inspect_handover,
+    record_completion,
+    register_matter,
+)
 from domain.contract import require_text
 
 
@@ -20,6 +29,34 @@ def team_proof(team, phrase):
 
 def fallback(reason):
     return {'status': 'needs_review', 'reason': reason, 'citations': []}
+
+
+# 指问/承接词：出现这些词的一轮本身不携带新主题，必须继承该咨询号
+# 最近一个“实质性问题”（topic_question）的检索词。只保存原始主题问题，
+# 不把“它呢”这类指问句滚进主题，因此连问任意多遍都不会丢主题。
+ANAPHORA_TERMS = frozenset({
+    '还', '它', '这', '那', '其', '该', '此', '另',
+    'else', 'that', 'this', 'it', 'same', 'another',
+})
+
+
+def resolve_topic(question, before):
+    """Return (query_counter, topic_question) for the current turn."""
+    current = terms(question)
+    stored_topic = None
+    if before is not None:
+        keys = before.keys()
+        if 'topic_question' in keys and before['topic_question']:
+            stored_topic = before['topic_question']
+        elif before['previous_question']:
+            stored_topic = before['previous_question']
+    anaphoric = bool(current.keys() & ANAPHORA_TERMS)
+    if before is not None and anaphoric and stored_topic:
+        query = current
+        query.update(terms(stored_topic))
+        # 主题保持为最初那件未结事项；当前指问句只用于本轮检索。
+        return query, stored_topic
+    return current, question
 
 
 def ask(conn, body, role):
@@ -43,11 +80,9 @@ def ask(conn, body, role):
     basis = (proposal_key, claim, policy['revision'], grant['revision'], selected['revision'])
     if before is not None and tuple(before[key] for key in ('proposal','team','policy_rev','grant_rev','proposal_rev')) != basis:
         return fallback('conversation_version_changed')
-    query = terms(question)
-    if before is not None and bool(query.keys() & {'还', '它', 'else', 'that'}):
-        query.update(terms(before['previous_question']))
+    query, topic_question = resolve_topic(question, before)
     rows = conn.execute(
-        '''SELECT r.paragraph,r.section,r.answer_ref FROM booking_evidence AS r
+        '''SELECT r.policy,r.edition,r.section,r.paragraph,r.answer_ref FROM booking_evidence AS r
         WHERE r.policy=? AND r.edition=? AND r.min_hours<=?
         ORDER BY r.section''', (policy['ref'], policy['edition'], selected['hours']),
     )
@@ -59,13 +94,27 @@ def ask(conn, body, role):
         document = terms(row['paragraph'])
         score = sum(min(freq, document[word]) for word, freq in query.items())
         if score:
-            eligible.append((score, row['section'], row['paragraph'], evidence['revision']))
+            eligible.append((score, row['section'], row['paragraph'], evidence['revision'],
+                             row['policy'], row['edition'], row['answer_ref']))
     if not eligible:
         return fallback('no_supported_section')
     eligible.sort(key=lambda record: (-record[0], record[1]))
-    conn.execute('INSERT INTO booking_dialogue VALUES(?,?,?,?,?,?,?) ON CONFLICT(tracking) DO UPDATE SET previous_question=excluded.previous_question',
-                 (tracking, *basis, question))
+    conn.execute(
+        '''INSERT INTO booking_dialogue
+           (tracking,proposal,team,policy_rev,grant_rev,proposal_rev,previous_question,topic_question)
+           VALUES(?,?,?,?,?,?,?,?)
+           ON CONFLICT(tracking) DO UPDATE SET
+             previous_question=excluded.previous_question,
+             topic_question=excluded.topic_question''',
+        (tracking, *basis, question, topic_question),
+    )
+    top = eligible[0]
+    # 把本轮主答段对应的未结事项登记到原咨询号，供交接班窗口派单与办结查询。
+    handover_ledger.register_answer_matter(
+        conn, consultation=tracking, policy=top[4], edition=top[5],
+        section=top[1], proposal=proposal_key, question=question,
+    )
     return {'status': 'answered', 'beam': beam['station'], 'policy_revision': policy['edition'],
             'answer': ' '.join(entry[2] for entry in eligible[:2]),
             'citations': [{'section': section, 'edition': policy['edition'], 'record_revision': revision}
-                          for _, section, _, revision in eligible[:2]]}
+                          for _, section, _, revision, _, _, _ in eligible[:2]]}

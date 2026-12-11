@@ -4,7 +4,7 @@ from pathlib import Path
 
 from domain import beams, policies, teams, proposals, answers
 from domain.booking_dialogue import team_proof
-from runtime.errors import BusinessError
+from domain import handover
 
 DATA = Path(__file__).resolve().parents[1] / "fixtures" / "desk.json"
 MODULES = {
@@ -31,6 +31,7 @@ def seed(conn):
         ('policy-7', 3, 'P7-3', '预约时数填写本次上机窗口，排班确认后可改。', 2, 'answer-7'),
         ('policy-7', 3, 'P7-4', '跨夜预约需要值班签收。', 8, 'answer-7'),
     ])
+    handover.install_catalog(conn)
     return {"examples": len(source), "desk": 'answer-7'}
 
 
